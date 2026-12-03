@@ -1,1 +1,4 @@
 edu_fineweb10B/
+__pycache__/
+modal_data.py
+modal_train.py
