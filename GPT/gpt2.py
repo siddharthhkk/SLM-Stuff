@@ -318,7 +318,7 @@ device_type = "cuda" if device.startswith("cuda") else "cpu"  # pytorch can be s
 # Another thing in gpt3 paper is that the batch size is 0.5M meaning B*T = 0.5M, so B = 488, but we can't have that big batch_size(Not that much GPU memory)
 # so we use Gradient accumation!
 total_batch_size = 524288    # 2**19, ~0.5M a good number!
-B = 64 #micro-batch size 16
+B = 128 #micro-batch size 16
 T = 1024 #sequence length
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total batch size is divisible by B*T * ddp_world_size" #ddp_world_size is 1 for single GPU!
 grad_accum_steps = total_batch_size // (B*T * ddp_world_size)  # 128 mini-batches for me and with B=16, it will 32 grad accum
@@ -340,7 +340,7 @@ if ddp:
     model = DDP(model, device_ids=[ddp_local_rank])
 raw_model = model.module if ddp else model   # always contained the raw unwrapped model used in optim!
 #Optimization!
-use_compile = False # torch.compile interferes with HellaSwag eval and Generation.
+use_compile = True # torch.compile interferes with HellaSwag eval and Generation. use raw_model for like evals and compile works
 if use_compile:
     model = torch.compile(model)   # speedup mainly comes from reducing python overhead and GPU read/writes! (kernel fusion)
 # It compiles it as a single object without python interpreter and performance: 330ms -> 129ms per batch, and tok/sec: 55,000 -> 1,26,000 throughput!
@@ -390,7 +390,7 @@ log_dir = 'log'
 os.makedirs(log_dir, exist_ok=True)
 log_file = os.path.join(log_dir, f'log.txt')
 if master_process:
-    with open(log_file, 'w') as f:
+    with open(log_file, 'a') as f:
         pass
 
 # takes tokens, mask, and logits, returns the index of the completion with the lowest loss
@@ -431,7 +431,7 @@ for step in range(max_steps):
                 x, y = val_loader.next_batch()
                 x, y = x.to(device), y.to(device)
                 with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = model(x, y)
+                    logits, loss = raw_model(x, y)
                 loss = loss / val_loss_steps
                 val_loss_accum += loss.detach()
         if ddp:
@@ -443,7 +443,7 @@ for step in range(max_steps):
 
 
     # once in a while evaluate hellaswag
-    if (step % 250 == 0 or (step == max_steps - 1)) and (not use_compile):
+    if step % 250 == 0 or (step == max_steps - 1):
         num_correct_norm = 0
         num_total = 0
         for i, example in enumerate(iterate_examples("val")):
@@ -495,7 +495,7 @@ for step in range(max_steps):
 
 
     # once in a while generate from the model (except step 0, which is noise)
-    if ((step > 0 and step % 250 == 0) or (step == max_steps - 1)) and (not use_compile):
+    if ((step > 0 and step % 250 == 0) or (step == max_steps - 1)):
         model.eval()
         num_return_sequences = 4
         max_length = 32
