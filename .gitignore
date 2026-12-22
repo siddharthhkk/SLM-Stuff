@@ -2,3 +2,8 @@ edu_fineweb10B/
 __pycache__/
 modal_data.py
 modal_train.py
+GPT/log/
+hellaswag/
+*.bin
+*.png
+infer_gpt2
