@@ -59,16 +59,32 @@ hellaswags = {
     "test": "https://raw.githubusercontent.com/rowanz/hellaswag/master/data/hellaswag_test.jsonl",
 }
 
+# The original GitHub raw URLs above are dead (the rowanz/hellaswag repo is no
+# longer accessible), so fall back to the Hugging Face parquet mirror.
+hf_parquets = {
+    "train": "https://huggingface.co/datasets/Rowan/hellaswag/resolve/main/data/train-00000-of-00001.parquet",
+    "val": "https://huggingface.co/datasets/Rowan/hellaswag/resolve/main/data/validation-00000-of-00001.parquet",
+    "test": "https://huggingface.co/datasets/Rowan/hellaswag/resolve/main/data/test-00000-of-00001.parquet",
+}
+
 enc = tiktoken.get_encoding("gpt2")
 
 def download(split):
     """Downloads HellaSwag DATA_CACHE_DIR"""
     os.makedirs(DATA_CACHE_DIR, exist_ok=True)
-    data_url = hellaswags[split]
     data_filename = os.path.join(DATA_CACHE_DIR, f"hellaswag_{split}.jsonl")
-    if not os.path.exists(data_filename):
-        print(f"Downloading {data_url} to {data_filename}...")
-        download_file(data_url, data_filename)
+    if os.path.exists(data_filename) and os.path.getsize(data_filename) > 1024:
+        return
+    parquet_url = hf_parquets[split]
+    parquet_filename = os.path.join(DATA_CACHE_DIR, f"hellaswag_{split}.parquet")
+    print(f"Downloading {parquet_url} to {parquet_filename}...")
+    download_file(parquet_url, parquet_filename)
+    import pyarrow.parquet as pq
+    table = pq.read_table(parquet_filename)
+    with open(data_filename, "w") as f:
+        for example in table.to_pylist():
+            f.write(json.dumps(example) + "\n")
+    os.remove(parquet_filename)
 
 def render_example(example):
     """
@@ -78,7 +94,7 @@ def render_example(example):
     - label (the index of the correct completion, which we hope has the highest likelihood)
     """
     ctx = example["ctx"]
-    label = example["label"]
+    label = int(example["label"])
     endings = example["endings"]
 
     # data needed to reproduce this eval on the C size

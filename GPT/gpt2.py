@@ -10,12 +10,12 @@ from evals import render_example, iterate_examples
 
 
 @dataclass
-class GPTconfig:
+class GPTconfig:  #51.5M parameters
     block_size: int = 1024     #max sequence length
     vocab_size: int = 50257
-    n_layer: int = 12
-    n_head: int = 12
-    n_embd: int = 768         
+    n_layer: int = 8#12
+    n_head: int = 8#12
+    n_embd: int = 512#768         
 
 
 class CasualSelfAttention(nn.Module):
@@ -318,21 +318,25 @@ device_type = "cuda" if device.startswith("cuda") else "cpu"  # pytorch can be s
 # Another thing in gpt3 paper is that the batch size is 0.5M meaning B*T = 0.5M, so B = 488, but we can't have that big batch_size(Not that much GPU memory)
 # so we use Gradient accumation!
 total_batch_size = 524288    # 2**19, ~0.5M a good number!
-B = 128 #micro-batch size 16
+B = 4 #micro-batch size 16
 T = 1024 #sequence length
+val_B = B # same as training micro-batch (keeps the 2,621,440-token val protocol via more batches)
+VAL_TOKENS = 20 * 128 * 1024 # GPT-2 / gpt2.py val protocol (20 batches of B=128, T=1024)
 assert total_batch_size % (B * T * ddp_world_size) == 0, "make sure total batch size is divisible by B*T * ddp_world_size" #ddp_world_size is 1 for single GPU!
 grad_accum_steps = total_batch_size // (B*T * ddp_world_size)  # 128 mini-batches for me and with B=16, it will 32 grad accum
+assert VAL_TOKENS % (val_B * T * ddp_world_size) == 0, "make sure val tokens divisible by val_B*T * ddp_world_size"
+val_loss_steps = VAL_TOKENS // (val_B * T * ddp_world_size)
 # now we have to do forward and backward pass grad_accum_step times (also new batch for each step!)
 if master_process:
     print(f'total desired batch size: {total_batch_size}')
     print(f'=> calculated gradient accumulation steps: {grad_accum_steps}')
 # as we want different slice of data to go to each gpu for training we also pass process_rank and no. of processess
 data_loader = DataLoader(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='train') # don't have the gpu to go b=32, t=1024!
-val_loader = DataLoader(B=B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='val')
+val_loader = DataLoader(B=val_B, T=T, process_rank=ddp_rank, num_processes=ddp_world_size, split='val')
 
 # device = 'cuda' if torch.cuda.is_available() else 'cpu'
 # model = GPT.pre_trained('gpt2')   #pre trained model
-model = GPT(GPTconfig(vocab_size=50307)) # multiple of 64, 128 good!
+model = GPT(GPTconfig(vocab_size=50304)) # multiple of 64, 128 good!
 model.to(device)
 from torch.nn.parallel import DistributedDataParallel as DDP
 import torch.distributed as dist
@@ -371,7 +375,7 @@ min_lr = max_lr * 0.1 #10% of max_lr
 # as we have 10B tokens in dataset and a single step goes over total_batch_size = 524288(2**19) and we want to go till (10B / 2**19) which is 19,073. A single Epoch!
 # and warmup_steps in gpt3 paper was till 375M tokens! so 375M / 2**19 = 715
 warmup_steps = 715
-max_steps = 19073
+max_steps = 19073 *2
 def lr_scheduler(it):
     # Linear warmup
     if it < warmup_steps:
@@ -418,28 +422,45 @@ def get_most_likely_row(tokens, mask, logits):
 # from growing too large (i.e one weight holding too much value), and reduces overfitting! also applied fused AdamW!
 # optim = torch.optim.AdamW(model.parameters(), lr=3e-4, betas=(0.9, 0.95), eps=1e-8)
 optim = raw_model.configure_optimizers(lr=6e-4, betas=(0.9, 0.95), eps=1e-8, weight_decay=0.1, device_type=device_type)
+
+def evaluate_val_loss():
+    model.eval()
+    val_loader.reset()
+    loss_acc = 0.0
+    with torch.no_grad():
+        for _ in range(val_loss_steps):
+            x, y = val_loader.next_batch()
+            x, y = x.to(device), y.to(device)
+            with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
+                logits, loss = raw_model(x, y)
+            loss = loss / val_loss_steps
+            loss_acc += loss.detach()
+    if ddp:
+        dist.all_reduce(loss_acc, op=dist.ReduceOp.AVG)
+    return loss_acc.item()
+
 for step in range(max_steps):
     t0 = time.time()
     # evaluate validation loss at every 250th step and at last step!
     if step % 250 == 0 or (step == max_steps - 1):
-        model.eval()
-        val_loader.reset()
-        with torch.no_grad():
-            val_loss_accum = 0.0
-            val_loss_steps = 20
-            for _ in range(val_loss_steps):
-                x, y = val_loader.next_batch()
-                x, y = x.to(device), y.to(device)
-                with torch.autocast(device_type=device_type, dtype=torch.bfloat16):
-                    logits, loss = raw_model(x, y)
-                loss = loss / val_loss_steps
-                val_loss_accum += loss.detach()
-        if ddp:
-            dist.all_reduce(val_loss_accum, op=dist.ReduceOp.AVG)
+        val_loss_value = evaluate_val_loss()
         if master_process:
-            print(f'validation loss: {val_loss_accum.item():.4f}')
+            print(f'validation loss: {val_loss_value:.4f}')
             with open(log_file, 'a') as f:
-                f.write(f'{step} val {val_loss_accum.item():.4f}\n')
+                f.write(f'{step} val {val_loss_value:.4f}\n')
+
+    # save periodic checkpoint after eval, before the next training update, so
+    # the stored val_loss matches the saved weights exactly
+    if master_process and step > 0 and step % 2000 == 0:
+        checkpoint_path = os.path.join(log_dir, f"model_{step:05d}.pt")
+        checkpoint = {
+            'model': raw_model.state_dict(),
+            'optimizer': optim.state_dict(),
+            'config': raw_model.config,
+            'step': step,
+            'val_loss': val_loss_value
+        }
+        torch.save(checkpoint, checkpoint_path)
 
 
     # once in a while evaluate hellaswag
@@ -475,27 +496,8 @@ for step in range(max_steps):
             with open(log_file, "a") as f:
                 f.write(f"{step} hella {acc_norm:.4f}\n")
 
-    if master_process and step > 0 and (step % 5000 == 0 or step == max_steps - 1):
-        checkpoint_path = os.path.join(log_dir, f"model_{step:05d}.pt")
-        checkpoint = {
-            'model': raw_model.state_dict(),
-            'config': raw_model.config,
-            'step': step,
-            'val_loss': val_loss_accum.item()
-        }
-        # you might also want to add optimizer.state_dict() and
-        # rng seeds etc., if you wanted to more exactly resume training
-        torch.save(checkpoint, checkpoint_path)
-        # Persist checkpoint to Modal Volume immediately
-        try:
-            import modal
-            modal.Volume.from_name("gpt2-training-vol").commit()
-        except Exception:
-            pass
-
-
-    # once in a while generate from the model (except step 0, which is noise)
-    if ((step > 0 and step % 250 == 0) or (step == max_steps - 1)):
+    # generate once at the very end (periodic sampling during training wastes compute)
+    if step == max_steps - 1:
         model.eval()
         num_return_sequences = 4
         max_length = 32
@@ -512,6 +514,8 @@ for step in range(max_steps):
                     logits, loss = raw_model(xgen) # (B, T, vocab_size)
                 # take the logits at the last position
                 logits = logits[:, -1, :] # (B, vocab_size)
+                # mask padded vocab tokens so they can't be sampled (enc.decode would fail)
+                logits[:, enc.n_vocab:] = float('-inf')
                 # get the probabilities
                 probs = F.softmax(logits, dim=-1)
                 # do top-k sampling of 50 (huggingface pipeline default)
@@ -568,6 +572,20 @@ for step in range(max_steps):
         print(f'loss at {step} is {loss_accum.item()}, lr: {lr:.4e}, norm: {norm:.4f}, dt: {dt:.2f}ms, tok/sec: {tok_sec:.2f}')
         with open(log_file, 'a') as f:
             f.write(f'{step} train {loss_accum.item():.6f}\n')
+
+# final checkpoint after the last optimizer update, with val_loss evaluated on the final weights
+final_val_loss = evaluate_val_loss()
+if master_process:
+    checkpoint_path = os.path.join(log_dir, f"model_{max_steps:05d}.pt")
+    checkpoint = {
+        'model': raw_model.state_dict(),
+        'optimizer': optim.state_dict(),
+        'config': raw_model.config,
+        'step': max_steps,
+        'val_loss': final_val_loss
+    }
+    torch.save(checkpoint, checkpoint_path)
+    print(f'final validation loss: {final_val_loss:.4f}')
 
 if ddp:
     destroy_process_group()
