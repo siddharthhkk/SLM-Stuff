@@ -1,4 +1,5 @@
 """Parse the GPT training log and plot loss, HellaSwag, and params-vs-HellaSwag."""
+# python bench.py --log log/log.txt --out bench.png --params-m 51.5
 
 import argparse
 import os
@@ -76,6 +77,7 @@ def plot_log(streams, size, out_path, params_m=51.5):
     loss_baseline = LOSS_BASELINE.get(size)
     hella2 = HELLA2_BASELINE.get(size)
     hella3 = HELLA3_BASELINE.get(size)
+    model_label = f"ours ({params_m:g}M)"
 
     max_step = max(xs[-1] for xs, _ in streams.values())
     xmax = max(max_step, STEPS_PER_EPOCH) * 1.05
@@ -87,11 +89,11 @@ def plot_log(streams, size, out_path, params_m=51.5):
     # Panel 1: train/val loss
     if "train" in streams:
         xs, ys = streams["train"]
-        ax_loss.plot(xs, ys, label=f"nanogpt ({size}) train loss", alpha=0.6, lw=1.0)
+        ax_loss.plot(xs, ys, label=f"{model_label} train loss", alpha=0.6, lw=1.0)
         print("Min Train Loss:", min(ys))
     if "val" in streams:
         xs, ys = streams["val"]
-        ax_loss.plot(xs, ys, label=f"nanogpt ({size}) val loss", lw=1.5)
+        ax_loss.plot(xs, ys, label=f"{model_label} val loss", lw=1.5)
         print("Min Validation Loss:", min(ys))
     if loss_baseline is not None:
         ax_loss.axhline(loss_baseline, color="r", linestyle="--",
@@ -124,7 +126,7 @@ def plot_log(streams, size, out_path, params_m=51.5):
     # Panel 2: HellaSwag acc_norm
     if "hella" in streams:
         xs, ys = streams["hella"]
-        ax_hella.plot(xs, ys, label=f"nanogpt ({size})", lw=1.5)
+        ax_hella.plot(xs, ys, label=model_label, lw=1.5)
         print("Max Hellaswag eval:", max(ys))
     if hella2 is not None:
         ax_hella.axhline(hella2, color="r", linestyle="--",
@@ -179,13 +181,13 @@ def plot_log(streams, size, out_path, params_m=51.5):
         xs, ys = streams["hella"]
         max_ep = int(round(xs[-1] / STEPS_PER_EPOCH))
         if max_ep == 0:
-            ours.append((xs[-1], ys[-1], "ours"))
+            ours.append((xs[-1], ys[-1], model_label))
         else:
             for e in range(1, max_ep + 1):
                 target = e * STEPS_PER_EPOCH
                 step, val = _nearest(xs, ys, target)
                 if abs(step - target) <= STEPS_PER_EPOCH // 2:
-                    ours.append((step, val, f"ours {e}ep"))
+                    ours.append((step, val, f"{model_label} {e}ep"))
     for _, val, label in ours:
         ax_params.scatter([params_m], [val], color="tab:blue", s=70, zorder=7,
                           edgecolor="white")
@@ -202,7 +204,7 @@ def plot_log(streams, size, out_path, params_m=51.5):
     ax_params.grid(alpha=0.2, which="both")
     ax_params.legend(fontsize=7.5, loc="lower right")
 
-    fig.suptitle(f"GPT ({size}) training progress vs OpenAI GPT-2/GPT-3", fontsize=12)
+    fig.suptitle(f"GPT ({params_m:g}M) training progress vs OpenAI GPT-2/GPT-3", fontsize=12)
     fig.tight_layout()
     os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
     fig.savefig(out_path, dpi=150)
@@ -213,7 +215,8 @@ def plot_log(streams, size, out_path, params_m=51.5):
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--log", default=None, help="path to training log.txt")
-    p.add_argument("--size", default="124M", choices=sorted(LOSS_BASELINE.keys() | HELLA2_BASELINE.keys()))
+    p.add_argument("--size", default="124M", choices=sorted(LOSS_BASELINE.keys() | HELLA2_BASELINE.keys()),
+                   help="reference GPT-2/GPT-3 baseline size")
     p.add_argument("--params-m", type=float, default=51.5, help="our model parameter count in millions")
     p.add_argument("--out", default=DEFAULT_OUT, help="output plot path")
     args = p.parse_args()
