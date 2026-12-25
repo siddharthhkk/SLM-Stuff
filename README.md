@@ -36,28 +36,45 @@ Fine-tuning results:
 
 | Result | Value |
 |---|---|
-| Val loss (step 0) | `[insert here]` |
-| Val loss (step 1000) | `[insert here]` |
-| Final train loss | `[insert here]` |
-| Wall time | `[insert here]` |
-| Sample generation | `[insert here]` |
+| Val loss (step 0) | `5.32541` |
+| Val loss (step 1000) | `3.89343` |
+| Final train loss | `2.93336` (step 1192; last-100 mean `~3.58`) |
+| Wall time | `5h 18m 59s` (`~16.0s/step`) |
+| Sample generation | See below |
+
+`ROMEO:\n` from `data/gpt2_124M_finetuned.bin` (`--temperature 0.8 --top-k 50 --seed 1337`, 64 tokens):
+
+```text
+This is your sister.
+
+<|endoftext|>ROMEO:
+You have been in love with her, she hath had,
+But she hath not: 'tis now a cold-cold kiss
+To sweet my heart.
+
+<|endoftext|>ELBOW:
+And so am I in love with my sister:
+Come, I
+```
 
 ### Inference
 
-`infer_gpt2.cpp` is a standalone FP32 inference baseline (no autograd, no KV cache). `parity_gpt2.py` checks last-token logits against Hugging Face GPT-2 124M.
+`infer_gpt2.cpp` is a standalone C++ GPT-2 124M inference implementation (no autograd), with FP32 no-cache baseline (`--no-cache`), KV-cached decode, AVX2/FMA kernels (`--kernel fast`), INT8/Q4 quantization (`--quant`), and perplexity evaluation (`--ppl-file`). It defaults to the fine-tuned checkpoint `data/gpt2_124M_finetuned.bin`; pass `--ckpt data/gpt2_124M.bin` to use the pretrained base weights. `parity_gpt2.py` checks last-token logits against Hugging Face GPT-2 124M using the base checkpoint.
 
-- **Implemented:** token + position embeddings → 12 pre-LN blocks → final LayerNorm → tied `lm_head`; token-ID prompts, greedy/temperature/top-k sampling, `--bench`, and `--dump-logits`.
-- **Parity check (single prompt `15496,11,314`):** PASS — `max_abs_diff = 3.81e-4`, `cosine_similarity = 1.000000000`, argmax match (`1101`).
+- **Implemented:** token + position embeddings → 12 pre-LN blocks → final LayerNorm → tied `lm_head`; token-ID prompts, greedy/temperature/top-k sampling; FP32 no-cache and per-layer K/V cache; AVX2/FMA + OpenMP linear kernels; per-channel INT8 and group-wise Q4 PTQ; PPL mode; `--bench`, and `--dump-logits`.
+- **Parity check (single prompt `15496,11,314`):** PASS — `max_abs_diff = 7.63e-5`, `mean_abs_diff = 1.77e-5`, `cosine_similarity = 1.000000000`, argmax match (`1101`).
 
 | Experiment | What changes | Result |
 |---|---|---|
-| FP32 baseline (no cache) | `B = 1`; recomputes the full prefix for every generated token | `[insert here — prefill/TTFT, decode tok/s, peak RSS]` |
-| KV cache | Per-layer K/V cache; prefill + single-token decode | `[insert here — decode tok/s, speedup, KV bytes/token]` |
-| Optimized kernels | Cache-blocked/transposed matmul + OpenMP, then AVX2/FMA; compare with OpenBLAS | `[insert here — GFLOP/s, % OpenBLAS ceiling, tok/s]` |
-| INT8 PTQ | Per-channel INT8 weights, fused dequant-dot | `[insert here — size, tok/s, PPL delta]` |
-| Q4 PTQ | Group-wise Q4 weights + scales | `[insert here — size, tok/s, PPL delta]` |
-| Quality check | FP32 vs INT8/Q4 perplexity on validation data | `[insert here — dataset, PPL values]` |
-| Generation demo | Prompt + sample from the fine-tuned checkpoint | `[insert here]` |
+| FP32 baseline (no cache) | `B = 1`; recomputes full prefix per token | `prefill 324.2 ms`, `TTFT 324.2 ms`, `decode 2.56 tok/s`, `peak RSS 483 MiB` |
+| KV cache | Per-layer K/V cache; prefill + single-token decode (scalar matmul) | `decode 48.28 tok/s` (`18.9x` baseline); `73,728 B/token` (`72 MiB` at 1024 ctx); `peak RSS 555 MiB` |
+| Optimized kernels | AVX2/FMA microkernels + OpenMP; compare with PyTorch/MKL ceiling | `decode 55.77 tok/s` (`21.8x` baseline); `prefill 50.1 ms` (`6.5x`); `~158 GFLOP/s` prefill (`66%` of MKL), `~13.8 GFLOP/s` decode (`87%` of MKL) |
+| INT8 PTQ | Per-channel symmetric INT8 weights, fused dequant-dot | `127.7 MB` (`3.9x` smaller), `peak RSS 202 MiB`, `166.9 tok/s` (`65.2x` baseline); PPL `+0.18%` |
+| Q4 PTQ | Group-32 symmetric Q4 linear weights + scales; tied embedding/`lm_head` kept INT8 | `95.5 MB` (`5.2x` smaller), `peak RSS 171 MiB`, `185.3 tok/s` (`72.4x` baseline); PPL `+4.66%` |
+| Quality check | FP32 vs INT8/Q4 PPL; `ctx = 512`; fine-tuned checkpoint | Tiny Shakespeare val (32,256 tok / 63 windows): FP32 `38.00`, INT8 `38.07` (`+0.18%`), Q4 `39.77` (`+4.66%`); mean NLL `3.6376 / 3.6393 / 3.6831` |
+| Generation demo | Prompt + sample from fine-tuned checkpoint | See `ROMEO:\n` sample in fine-tuning section above |
+
+**Benchmark protocol:** All benchmark, PTQ, PPL, and generation rows use the fine-tuned checkpoint `data/gpt2_124M_finetuned.bin` (the binary default). The parity check is the only result using the pretrained base `data/gpt2_124M.bin` (to compare against HF GPT-2). `OMP_NUM_THREADS=8`, 32-token Tiny Shakespeare validation prompt, 16 generated tokens, greedy decoding, median of 5 runs. Decode tok/s covers the 15 decode tokens (excludes prefill). Peak RSS includes the allocated KV cache (`72 MiB` for 1024 context). Effective GFLOP/s uses linear-layer FLOPs (`247.1 MFLOP/token`); MKL ceiling was measured on identical linear shapes with distinct per-layer weights. Thread sweep (FP32 fast, 1/2/4/8 threads): prefill `177.0 / 109.1 / 82.7 / 50.7 ms`, decode `38.6 / 51.0 / 52.6 / 50.9 tok/s` (decode is memory-bandwidth-bound around 2–4 threads). Naive Q4 on the tied embedding/`lm_head` collapsed base-model FineWeb PPL to `523.7` vs `26.14`, so Q4 keeps that table at INT8.
 
 ---
 
